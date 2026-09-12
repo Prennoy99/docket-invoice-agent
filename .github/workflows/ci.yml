@@ -1,0 +1,49 @@
+# The CI gate the README describes: lint, strict types, the fast test suite,
+# and the deterministic eval. Deliberately installs only the dev lockfile --
+# never the `ui` extra, never a Groq key -- so the gate is free, offline,
+# reproducible, and cannot be failed by the viewer or by a hosted model.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.lock.txt
+
+      - name: Install (dev lockfile only)
+        run: python -m pip install -r requirements-dev.lock.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Type-check (src/ and tools/)
+        run: mypy
+
+      - name: Fast test suite (offline; slow and llm markers excluded)
+        run: pytest -m "not slow"
+
+      - name: Deterministic eval gate
+        run: python tools/run_eval.py
+
+      - name: Verify frozen manifests
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          from docket.manifest import verify_manifest
+          ok = True
+          for tier in ("fixtures/frozen", "fixtures/rendered", "evals/golden"):
+              match, problems = verify_manifest(Path(tier), Path(tier) / "MANIFEST.sha256")
+              print(tier, "OK" if match else problems)
+              ok &= match
+          raise SystemExit(0 if ok else 1)
+          EOF
