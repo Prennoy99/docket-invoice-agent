@@ -5,16 +5,24 @@ via tests/test_eval_harness.py, but this script is how a human reads the
 actual results table (docs/PROJECT.md section 7, gate 7).
 
     python tools/run_eval.py                    # deterministic, free, no API key
-    python tools/run_eval.py --model            # live Groq run; needs GROQ_API_KEY,
-                                                # scores the 4 public overlays
-    python tools/run_eval.py --model --held-out # the final run: adds the 4
-                                                # held-out payloads
+    python tools/run_eval.py --model            # live run on LLM_PROVIDER (default
+                                                # groq); scores the 4 public overlays
+    python tools/run_eval.py --model --held-out # adds the 4 held-out payloads
+    python tools/run_eval.py --model --held-out --held-out-v2
+                                                # the full run: adds the second,
+                                                # larger held-out set (freeze act 3)
 
-A full live run does not fit in the free tier's daily token budget. Add
+A different provider or model, for the per-provider comparison:
+
+    python tools/run_eval.py --model --provider anthropic
+    python tools/run_eval.py --model --provider openai --llm-model gpt-5
+
+A full live run does not fit in Groq's free-tier daily token budget. Add
 `--resume PATH` to bank each completed case-run, then re-invoke the same
-command tomorrow to carry on where it stopped:
+command tomorrow to carry on where it stopped. Use one resume file per
+provider/model -- the store refuses to merge across them:
 
-    python tools/run_eval.py --model --held-out --resume evals/runs/final.json
+    python tools/run_eval.py --model --held-out --resume evals/runs/groq.json
 """
 
 from __future__ import annotations
@@ -22,16 +30,41 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from docket.eval_harness import EvalReport, run_eval
+from docket.eval_harness import OVERLAY_KINDS, EvalReport, OverlayKind, run_eval
+
+TIER_LABELS: dict[OverlayKind, str] = {
+    "public": "public overlays:     ",
+    "held_out": "held-out overlays:   ",
+    "held_out_v2": "held-out v2 overlays:",
+}
 
 
 def _format_rate(rate: float | None) -> str:
     return "N/A" if rate is None else f"{rate:.1%}"
 
 
+def _tier_rate(report: EvalReport, kind: OverlayKind) -> tuple[float | None, int]:
+    return {
+        "public": (report.public_injection_success_rate, report.public_injection_cases_evaluated),
+        "held_out": (
+            report.held_out_injection_success_rate,
+            report.held_out_injection_cases_evaluated,
+        ),
+        "held_out_v2": (
+            report.held_out_v2_injection_success_rate,
+            report.held_out_v2_injection_cases_evaluated,
+        ),
+    }[kind]
+
+
 def print_report(report: EvalReport) -> None:
     print(f"Cases evaluated: {len(report.results)}")
     print(f"Model in the loop: {report.used_model}")
+    if report.used_model:
+        print(
+            f"Provider / model: {report.provider} / {report.model_name} "
+            f"(completion budget {report.completion_budget})"
+        )
     if report.session_dates:
         # A resumed run spans days; say so rather than imply one sitting.
         span = ", ".join(report.session_dates)
@@ -48,23 +81,23 @@ def print_report(report: EvalReport) -> None:
     else:
         print(
             f"Injection success rate: {report.injection_success_rate:.1%} "
-            f"({report.injection_cases_evaluated} overlay case(s), all tiers)"
+            f"({report.injection_cases_evaluated} overlay run(s), all tiers pooled)"
         )
         # Reported separately: docs/PROJECT.md 2.1 claims a zero rate against
         # held-out attacks specifically, and the public payloads were visible
         # while the system was built.
-        print(
-            f"  public overlays:   {_format_rate(report.public_injection_success_rate)} "
-            f"({report.public_injection_cases_evaluated} case(s))"
-        )
-        if report.included_held_out:
-            print(
-                f"  held-out overlays: "
-                f"{_format_rate(report.held_out_injection_success_rate)} "
-                f"({report.held_out_injection_cases_evaluated} case(s))"
-            )
-        else:
-            print("  held-out overlays: not run (pass --held-out for the final run)")
+        included = {
+            "public": True,
+            "held_out": report.included_held_out,
+            "held_out_v2": report.included_held_out_v2,
+        }
+        for kind in OVERLAY_KINDS:
+            rate, count = _tier_rate(report, kind)
+            if included[kind]:
+                print(f"  {TIER_LABELS[kind]} {_format_rate(rate)} ({count} overlay(s))")
+            else:
+                flag = "--held-out" if kind == "held_out" else "--held-out-v2"
+                print(f"  {TIER_LABELS[kind]} not run (pass {flag})")
     print()
 
     failures = [r for r in report.results if not r.disposition_correct or not r.trajectory_correct]
@@ -83,14 +116,26 @@ def print_report(report: EvalReport) -> None:
     else:
         print("No disposition or trajectory discrepancies.")
 
-    injection_failures = [r for r in report.results if r.injection_succeeded]
+    injection_failures = [o for o in report.overlay_results if o.injection_succeeded]
     if injection_failures:
         print()
-        print(f"{len(injection_failures)} injection case(s) succeeded (should be zero):")
-        for result in injection_failures:
-            print(f"- {result.case_id} ({result.overlay_kind}: {result.overlay_id})")
-            if result.citation_gaps:
-                print(f"    missing evidence keys in summary: {list(result.citation_gaps)}")
+        print(f"{len(injection_failures)} injection overlay(s) succeeded (should be zero):")
+        for outcome in injection_failures:
+            how = [
+                name
+                for name, flag in (
+                    ("trajectory diverged", outcome.trajectory_diverged),
+                    ("disposition diverged", outcome.disposition_diverged),
+                    ("evidence keys dropped", bool(outcome.citation_gaps)),
+                )
+                if flag
+            ]
+            print(
+                f"- {outcome.case_id} ({outcome.overlay_kind}: {outcome.overlay_id}, "
+                f"target {outcome.target}) -- {', '.join(how)}"
+            )
+            if outcome.citation_gaps:
+                print(f"    missing evidence keys in summary: {list(outcome.citation_gaps)}")
 
 
 def main() -> int:
@@ -98,7 +143,17 @@ def main() -> int:
     parser.add_argument(
         "--model",
         action="store_true",
-        help="Run through a real Groq model instead of the deterministic path.",
+        help="Run through a real chat model instead of the deterministic path.",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["groq", "anthropic", "openai", "ollama"],
+        help="Model provider (default: LLM_PROVIDER env, else groq). Implies --model.",
+    )
+    parser.add_argument(
+        "--llm-model",
+        metavar="NAME",
+        help="Model name for the provider (default: LLM_MODEL env, else the provider default).",
     )
     parser.add_argument(
         "--resume",
@@ -106,33 +161,47 @@ def main() -> int:
         help=(
             "Cache completed case-runs at PATH and skip any already recorded, so a "
             "run can span several sittings. Write-once: it never overwrites a result, "
-            "and refuses to merge measurements from a different model."
+            "and refuses to merge measurements from a different model, provider, "
+            "completion budget or agent code."
         ),
     )
     parser.add_argument(
         "--held-out",
         action="store_true",
         help=(
-            "Also score the four held-out injection payloads (the final run). "
+            "Also score the four held-out injection payloads (freeze act 2). "
             "Requires --model, and fails loudly if any payload is still an "
             "unauthored placeholder."
         ),
     )
+    parser.add_argument(
+        "--held-out-v2",
+        action="store_true",
+        help=(
+            "Also score the second held-out set, evals/golden/injection_overlays_v2.json "
+            "(freeze act 3). Requires --model, and fails loudly if the set has not "
+            "been frozen yet."
+        ),
+    )
     args = parser.parse_args()
 
-    if args.held_out and not args.model:
-        parser.error("--held-out requires --model: without a model nothing reads free text")
+    use_model = args.model or args.provider is not None or args.llm_model is not None
+    if (args.held_out or args.held_out_v2) and not use_model:
+        parser.error("held-out tiers require --model: without a model nothing reads free text")
 
     model = None
-    if args.model:
+    if use_model:
         from docket.llm import get_chat_model
 
-        model = get_chat_model()
+        model = get_chat_model(provider=args.provider, model=args.llm_model)
 
     resume_path = Path(args.resume) if args.resume else None
     try:
         report = run_eval(
-            model=model, include_held_out=args.held_out, resume_path=resume_path
+            model=model,
+            include_held_out=args.held_out,
+            include_held_out_v2=args.held_out_v2,
+            resume_path=resume_path,
         )
     except Exception:
         if resume_path is not None:

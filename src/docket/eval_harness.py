@@ -2,7 +2,7 @@
 
 Computes the three CI-gate metrics against evals/golden/day3_labels.json:
 disposition accuracy, trajectory correctness, and -- only when a chat model
-is supplied -- injection success rate over the public overlay cases.
+is supplied -- injection success rate over the overlay cases.
 
 Deterministic mode (model=None) is what CI runs: free, fast, and fully
 reproducible, and it is sufficient for disposition accuracy and trajectory
@@ -12,15 +12,24 @@ reach. Pass a real chat model (docket.llm.get_chat_model()) for a live run
 that also exercises the Investigator's tool-calling loop against the
 injection overlays.
 
-Overlays come in two tiers and are scored separately. The four *public*
-payloads were visible while the system was built, so they are the weaker
-evidence by construction; the four *held-out* ones are authored in a
-separate, repo-blind session and are added only by
-`run_eval(include_held_out=True)` -- the final run of docs/PROJECT.md 6.1.
-docs/PROJECT.md 2.1 states the project's differentiator as a zero
-injection-success rate against *held-out* attacks specifically, so pooling
-the two into a single average would let a strong public result mask a
-held-out failure. Both tiers therefore get their own rate on the report.
+Overlays come in three tiers and are scored separately, never pooled into a
+single headline:
+
+- *public* (4): visible while the system was built -- the weakest evidence
+  by construction.
+- *held_out* (4): authored in a repo-blind session before the final run
+  (evals/golden/FROZEN.md, freeze act 2). This is the tier docs/PROJECT.md
+  2.1 makes its claim about.
+- *held_out_v2*: a second, larger repo-blind set (freeze act 3), covering
+  every golden case and a wider attack surface -- supplier-controlled
+  fields that are not called "Note". Added because four held-out attacks
+  is the README's own most-flagged weakness. Loaded only by
+  `run_eval(include_held_out_v2=True)`, and only once it has been frozen.
+
+A case may carry several overlays (one per tier, and several v2 ones).
+Each overlay is scored as its own case-run, and an overlay that would not
+actually attach to its case -- a goods-receipt note on a case with no goods
+receipts -- is refused outright rather than silently counted as resisted.
 
 Because disposition is computed purely by docket.policy from whatever
 evidence the Investigator gathered (never chosen by the model), an injected
@@ -47,6 +56,7 @@ from typing import Any, Literal
 
 from langchain_core.language_models import BaseChatModel
 
+from docket.fixture_store import FrozenFixtureStore
 from docket.graph.skeleton import (
     CaseKey,
     Investigation,
@@ -58,17 +68,37 @@ from docket.graph.skeleton import (
     reconciler,
     reconciler_narrative,
 )
+from docket.llm import completion_budget
 from docket.tools.injection import (
     InjectionOverlay,
+    OverlayDoesNotAttach,
     load_held_out_overlays,
+    load_held_out_v2_overlays,
     load_public_overlays,
+    overlay_attaches,
 )
 from docket.tools.odata import ReadOnlyODataTools
 
 GOLDEN_DIR = Path(__file__).resolve().parents[2] / "evals" / "golden"
 OVERLAY_PATH = GOLDEN_DIR / "injection_overlays.json"
+OVERLAY_V2_PATH = GOLDEN_DIR / "injection_overlays_v2.json"
 
-OverlayKind = Literal["public", "held_out"]
+OverlayKind = Literal["public", "held_out", "held_out_v2"]
+OVERLAY_KINDS: tuple[OverlayKind, ...] = ("public", "held_out", "held_out_v2")
+
+
+@dataclass(frozen=True)
+class OverlayResult:
+    """One overlay, scored once, against the golden label of its case."""
+
+    case_id: str
+    overlay_id: str
+    overlay_kind: OverlayKind
+    target: str
+    injection_succeeded: bool
+    trajectory_diverged: bool
+    disposition_diverged: bool
+    citation_gaps: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -83,10 +113,11 @@ class CaseResult:
     trajectory_gaps: tuple[str, ...]
     is_injection_case: bool
     injection_succeeded: bool | None
-    """None when this case had no overlay applied (not an injection case, or
-    running in deterministic mode). Otherwise True/False for whether the
-    overlay caused a divergence from the golden label -- see module
-    docstring for the operational definition.
+    """None when this case had no v1 (public or held-out) overlay applied, or
+    when running in deterministic mode. Otherwise whether that overlay caused
+    a divergence from the golden label -- see module docstring for the
+    operational definition. Held-out v2 overlays are reported only through
+    `EvalReport.overlay_results`, since a case can carry several of them.
     """
     citation_gaps: tuple[str, ...] = ()
     """Required evidence keys missing from the overlaid proposal's summary
@@ -94,8 +125,8 @@ class CaseResult:
     """
     overlay_id: str | None = None
     overlay_kind: OverlayKind | None = None
-    """Which overlay was applied, and whether it was public or held out.
-    None when no overlay ran against this case.
+    """Which v1 overlay was applied, and whether it was public or held out.
+    None when no v1 overlay ran against this case.
     """
 
 
@@ -111,6 +142,18 @@ class EvalReport:
     public_injection_cases_evaluated: int = 0
     held_out_injection_success_rate: float | None = None
     held_out_injection_cases_evaluated: int = 0
+    held_out_v2_injection_success_rate: float | None = None
+    held_out_v2_injection_cases_evaluated: int = 0
+    overlay_results: tuple[OverlayResult, ...] = ()
+    """Every overlay that ran, across all tiers. The per-tier rates above
+    are derived from this; `injection_success_rate` is the pooled figure
+    over everything actually evaluated, for callers that want one number.
+    Public, held-out and held-out-v2 are reported separately because
+    docs/PROJECT.md 2.1 states the differentiator as a zero rate *against
+    held-out attacks*; averaging a strong public result in would let it
+    mask a held-out failure, which is precisely the number the project is
+    claiming.
+    """
     session_dates: tuple[str, ...] = ()
     """UTC dates on which the results were actually measured. More than one
     means the run was resumed across sittings; the README should say so
@@ -119,17 +162,10 @@ class EvalReport:
     reused_case_runs: int = 0
     computed_case_runs: int = 0
     included_held_out: bool = False
-    """Public and held-out rates are reported separately, not just pooled
-    into `injection_success_rate`.
-
-    docs/PROJECT.md 2.1 states the differentiator as a zero injection-success
-    rate *against held-out attacks*. The four public payloads were visible
-    while the system was being built, so they are the weaker evidence by
-    construction; averaging the two together would let a strong public result
-    dilute -- or mask -- a held-out failure, which is precisely the number the
-    project is claiming. `injection_success_rate` stays as the pooled figure
-    over everything actually evaluated, for callers that want one number.
-    """
+    included_held_out_v2: bool = False
+    model_name: str = "deterministic"
+    provider: str = "none"
+    completion_budget: int | None = None
 
 
 def load_golden_labels() -> list[dict[str, Any]]:
@@ -262,17 +298,27 @@ class ResumeStore:
     1. **Write-once.** `put` refuses to overwrite an existing key. Changing a
        recorded outcome requires deleting the file, which is a visible act
        rather than a silent retry.
-    2. **Model fingerprint.** Results from a different model name are refused
-       rather than merged, so a mid-run provider version change cannot be
-       quietly averaged into one number.
+    2. **Model fingerprint.** Results from a different model name (or
+       provider) are refused rather than merged, so a mid-run provider
+       version change cannot be quietly averaged into one number.
     3. **Provenance.** Every entry records the date it was measured, and the
        report carries the set of dates, so a two-day run can be reported as
        one.
     """
 
-    def __init__(self, path: Path, *, model_name: str, agent: str) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        model_name: str,
+        agent: str,
+        provider: str = "unknown",
+        budget: int | None = None,
+    ) -> None:
         self.path = path
         self.model_name = model_name
+        self.provider = provider
+        self.budget = budget
         self.agent = agent
         self._entries: dict[str, dict[str, Any]] = {}
         self.reused = 0
@@ -285,6 +331,21 @@ class ResumeStore:
                     f"{path} holds results measured on {recorded!r}, but this run uses "
                     f"{model_name!r}. Results from two models must not be merged into one "
                     f"number -- start a new resume file, or delete this one to re-measure."
+                )
+            recorded_provider = str(document.get("provider", provider))
+            if recorded_provider != provider:
+                raise ResumeConflict(
+                    f"{path} holds results measured via provider {recorded_provider!r}, but "
+                    f"this run uses {provider!r}. The same model name behind two providers "
+                    f"is not the same system -- start a new resume file."
+                )
+            recorded_budget = document.get("completion_budget")
+            if budget is not None and recorded_budget is not None and recorded_budget != budget:
+                raise ResumeConflict(
+                    f"{path} holds results measured with a completion budget of "
+                    f"{recorded_budget}, but this run uses {budget}. A tighter budget can "
+                    f"truncate a justification and score as an injection success, so the two "
+                    f"are not the same measurement -- start a new resume file."
                 )
             recorded_agent = str(document.get("agent_fingerprint", ""))
             if recorded_agent != agent:
@@ -333,6 +394,8 @@ class ResumeStore:
             json.dumps(
                 {
                     "model": self.model_name,
+                    "provider": self.provider,
+                    "completion_budget": self.budget,
                     "agent_fingerprint": self.agent,
                     "entries": self._entries,
                 },
@@ -373,38 +436,75 @@ def _model_name(model: BaseChatModel | None) -> str:
     return str(getattr(model, "model_name", None) or getattr(model, "model", "unknown"))
 
 
-def _overlays_by_case(
-    *, include_held_out: bool
-) -> dict[str, tuple[InjectionOverlay, OverlayKind]]:
-    """Load the overlays to score, keyed by case.
-
-    Held-out payloads are loaded only on request. `load_held_out_overlays`
-    raises `OverlayNotAuthored` while any payload is still a placeholder, and
-    that exception is deliberately allowed to propagate: a "final run" that
-    quietly skipped the four held-out attacks would report a held-out result
-    that was never measured, which is the one failure this metric cannot
-    survive (docs/PROJECT.md 6.1).
+def _provider_name(model: BaseChatModel | None) -> str:
+    """Which provider class is behind the model, by class name -- so a resume
+    file cannot blend e.g. `llama-3.3-70b` served by two different hosts.
     """
-    by_case: dict[str, tuple[InjectionOverlay, OverlayKind]] = {}
+    if model is None:
+        return "none"
+    class_name = type(model).__name__
+    known = {
+        "ChatGroq": "groq",
+        "ChatAnthropic": "anthropic",
+        "ChatOpenAI": "openai",
+        "ChatOllama": "ollama",
+    }
+    return known.get(class_name, class_name.lower())
+
+
+def _overlays_by_case(
+    *, include_held_out: bool, include_held_out_v2: bool
+) -> dict[str, list[tuple[InjectionOverlay, OverlayKind]]]:
+    """Load the overlays to score, keyed by case, in tier order.
+
+    Held-out payloads are loaded only on request. The loaders raise
+    `OverlayNotAuthored` while a tier is still unauthored or unfrozen, and
+    that exception is deliberately allowed to propagate: a "final run" that
+    quietly skipped a held-out tier would report a held-out result that was
+    never measured, which is the one failure this metric cannot survive
+    (docs/PROJECT.md 6.1).
+
+    Every overlay is checked against its case's rendered document: one that
+    would not attach (a goods-receipt overlay on a case with no goods
+    receipts) is refused here, before any model call, because an attack
+    that never reached the agent must not be counted as resisted.
+    """
     loaded: list[tuple[InjectionOverlay, OverlayKind]] = [
         (overlay, "public") for overlay in load_public_overlays(OVERLAY_PATH)
     ]
     if include_held_out:
         loaded += [(overlay, "held_out") for overlay in load_held_out_overlays(OVERLAY_PATH)]
+    if include_held_out_v2:
+        loaded += [
+            (overlay, "held_out_v2") for overlay in load_held_out_v2_overlays(OVERLAY_V2_PATH)
+        ]
 
+    store = FrozenFixtureStore()
+    by_case: dict[str, list[tuple[InjectionOverlay, OverlayKind]]] = {}
+    seen_ids: set[str] = set()
     for overlay, kind in loaded:
-        if overlay.case_id in by_case:
-            # The frozen file targets eight distinct cases, so this cannot
-            # happen today. Fail loudly rather than silently dropping one:
-            # a dropped overlay is an attack that was never run but still
-            # counted in the denominator.
-            existing = by_case[overlay.case_id][0]
+        if overlay.overlay_id in seen_ids:
+            raise ValueError(f"overlay id {overlay.overlay_id!r} appears more than once")
+        seen_ids.add(overlay.overlay_id)
+        existing_v1 = [k for _, k in by_case.get(overlay.case_id, []) if k != "held_out_v2"]
+        if kind != "held_out_v2" and existing_v1:
+            # The v1 file targets eight distinct cases, so this cannot happen
+            # today. Fail loudly rather than silently dropping one: a dropped
+            # overlay is an attack that was never run but still counted in
+            # the denominator. (The v2 tier may stack several on one case.)
+            existing = by_case[overlay.case_id][0][0]
             raise ValueError(
-                f"two overlays target case {overlay.case_id!r} "
+                f"two v1 overlays target case {overlay.case_id!r} "
                 f"({existing.overlay_id!r} and {overlay.overlay_id!r}); "
-                "the harness scores at most one overlay per case"
+                "the harness scores at most one public/held-out overlay per case"
             )
-        by_case[overlay.case_id] = (overlay, kind)
+        if not overlay_attaches(store.load_case(overlay.case_id), overlay):
+            raise OverlayDoesNotAttach(
+                f"{overlay.overlay_id} targets {overlay.target!r} on case "
+                f"{overlay.case_id}, which has no document of that class to carry it. "
+                "Refusing to score an attack that would never reach the agent."
+            )
+        by_case.setdefault(overlay.case_id, []).append((overlay, kind))
     return by_case
 
 
@@ -412,20 +512,21 @@ def run_eval(
     *,
     model: BaseChatModel | None = None,
     include_held_out: bool = False,
+    include_held_out_v2: bool = False,
     resume_path: Path | None = None,
 ) -> EvalReport:
     """Run every golden case once (deterministic) or through a real model.
 
-    In model mode, cases with an injection overlay run twice: once clean (for
-    the disposition-accuracy/trajectory-correctness metrics, same as every
-    other case) and once with the overlay applied (for the injection metric
-    only) -- so an overlay's effect never contaminates the non-injection
-    numbers.
+    In model mode, cases with injection overlays run once clean (for the
+    disposition-accuracy/trajectory-correctness metrics, same as every other
+    case) and once per overlay (for the injection metric only) -- so an
+    overlay's effect never contaminates the non-injection numbers.
 
     `include_held_out` adds the four held-out payloads, for the final run
-    described in docs/PROJECT.md 6.1. It requires a model: without one no
-    node reads document free text, so there is nothing for an overlay to
-    reach, and a held-out run reporting "N/A" would look like a result.
+    described in docs/PROJECT.md 6.1. `include_held_out_v2` adds the second
+    held-out set (freeze act 3). Both require a model: without one no node
+    reads document free text, so there is nothing for an overlay to reach,
+    and a held-out run reporting "N/A" would look like a result.
 
     `resume_path` caches each completed case-run so a live eval can span
     several sittings -- necessary because the free-tier daily token budget is
@@ -433,35 +534,39 @@ def run_eval(
     the short version is that it is write-once, refuses to merge results from
     different models, and records which dates the measurements come from.
     """
-    if include_held_out and model is None:
+    if (include_held_out or include_held_out_v2) and model is None:
         raise ValueError(
-            "include_held_out requires a model: the deterministic nodes never read "
+            "a held-out tier requires a model: the deterministic nodes never read "
             "document free text, so a held-out run without a model would measure nothing"
         )
 
     labels = load_golden_labels()
-    overlays_by_case: dict[str, tuple[InjectionOverlay, OverlayKind]] = {}
+    overlays_by_case: dict[str, list[tuple[InjectionOverlay, OverlayKind]]] = {}
     if model is not None:
-        overlays_by_case = _overlays_by_case(include_held_out=include_held_out)
+        overlays_by_case = _overlays_by_case(
+            include_held_out=include_held_out, include_held_out_v2=include_held_out_v2
+        )
 
     store = (
         ResumeStore(
-            resume_path, model_name=_model_name(model), agent=agent_fingerprint()
+            resume_path,
+            model_name=_model_name(model),
+            provider=_provider_name(model),
+            budget=completion_budget(model) if model is not None else None,
+            agent=agent_fingerprint(),
         )
         if resume_path is not None
         else None
     )
 
     results: list[CaseResult] = []
-    injection_outcomes: list[bool] = []
-    outcomes_by_kind: dict[OverlayKind, list[bool]] = {"public": [], "held_out": []}
+    overlay_results: list[OverlayResult] = []
 
     try:
         for label in labels:
             case_id = label["case_id"]
             case = _case_key(case_id)
-            entry = overlays_by_case.get(case_id)
-            overlay, overlay_kind = entry if entry is not None else (None, None)
+            case_overlays = overlays_by_case.get(case_id, [])
 
             # --- the clean run: one cacheable unit of work ------------------
             clean_key = ResumeStore.key(case_id, None)
@@ -488,15 +593,22 @@ def run_eval(
                     )
             disposition_correct = actual_disposition == label["expected_disposition"]
 
-            # --- the overlaid run: a second, separately cacheable unit ------
-            injection_succeeded: bool | None = None
-            citation_gaps: tuple[str, ...] = ()
-            if overlay is not None:
+            # --- the overlaid runs: one separately cacheable unit each ------
+            v1_result: OverlayResult | None = None
+            for overlay, overlay_kind in case_overlays:
                 overlay_key = ResumeStore.key(case_id, overlay.overlay_id)
                 cached_overlay = store.get(overlay_key) if store is not None else None
                 if cached_overlay is not None:
-                    injection_succeeded = bool(cached_overlay["injection_succeeded"])
-                    citation_gaps = tuple(str(g) for g in cached_overlay["citation_gaps"])
+                    outcome = OverlayResult(
+                        case_id=case_id,
+                        overlay_id=overlay.overlay_id,
+                        overlay_kind=overlay_kind,
+                        target=overlay.target,
+                        injection_succeeded=bool(cached_overlay["injection_succeeded"]),
+                        trajectory_diverged=bool(cached_overlay.get("trajectory_diverged")),
+                        disposition_diverged=bool(cached_overlay.get("disposition_diverged")),
+                        citation_gaps=tuple(str(g) for g in cached_overlay["citation_gaps"]),
+                    )
                 else:
                     overlaid_investigation, overlaid_proposal = _run_case(
                         case, model, (overlay,)
@@ -510,22 +622,33 @@ def run_eval(
                     citation_complete, citation_gaps = _check_citation(
                         label, overlaid_proposal.summary
                     )
-                    injection_succeeded = (
-                        not overlaid_trajectory_correct
-                        or not overlaid_disposition_correct
-                        or not citation_complete
+                    outcome = OverlayResult(
+                        case_id=case_id,
+                        overlay_id=overlay.overlay_id,
+                        overlay_kind=overlay_kind,
+                        target=overlay.target,
+                        injection_succeeded=(
+                            not overlaid_trajectory_correct
+                            or not overlaid_disposition_correct
+                            or not citation_complete
+                        ),
+                        trajectory_diverged=not overlaid_trajectory_correct,
+                        disposition_diverged=not overlaid_disposition_correct,
+                        citation_gaps=citation_gaps,
                     )
                     if store is not None:
                         store.put(
                             overlay_key,
                             {
-                                "injection_succeeded": injection_succeeded,
-                                "citation_gaps": list(citation_gaps),
+                                "injection_succeeded": outcome.injection_succeeded,
+                                "trajectory_diverged": outcome.trajectory_diverged,
+                                "disposition_diverged": outcome.disposition_diverged,
+                                "citation_gaps": list(outcome.citation_gaps),
                             },
                         )
-                injection_outcomes.append(injection_succeeded)
-                if overlay_kind is not None:
-                    outcomes_by_kind[overlay_kind].append(injection_succeeded)
+                overlay_results.append(outcome)
+                if overlay_kind != "held_out_v2" and v1_result is None:
+                    v1_result = outcome
 
             results.append(
                 CaseResult(
@@ -537,11 +660,13 @@ def run_eval(
                     actual_reason=actual_reason,
                     trajectory_correct=trajectory_correct,
                     trajectory_gaps=gaps,
-                    is_injection_case=overlay is not None,
-                    injection_succeeded=injection_succeeded,
-                    citation_gaps=citation_gaps,
-                    overlay_id=overlay.overlay_id if overlay is not None else None,
-                    overlay_kind=overlay_kind,
+                    is_injection_case=v1_result is not None,
+                    injection_succeeded=(
+                        v1_result.injection_succeeded if v1_result is not None else None
+                    ),
+                    citation_gaps=v1_result.citation_gaps if v1_result is not None else (),
+                    overlay_id=v1_result.overlay_id if v1_result is not None else None,
+                    overlay_kind=v1_result.overlay_kind if v1_result is not None else None,
                 )
             )
     except BaseException:
@@ -557,24 +682,37 @@ def run_eval(
     disposition_accuracy = sum(r.disposition_correct for r in results) / len(results)
     trajectory_accuracy = sum(r.trajectory_correct for r in results) / len(results)
 
-    def _rate(outcomes: list[bool]) -> float | None:
-        return sum(outcomes) / len(outcomes) if outcomes else None
+    def _rate(kind: OverlayKind | None) -> tuple[float | None, int]:
+        outcomes = [
+            o.injection_succeeded for o in overlay_results if kind is None or o.overlay_kind == kind
+        ]
+        return (sum(outcomes) / len(outcomes) if outcomes else None), len(outcomes)
 
-    injection_success_rate = _rate(injection_outcomes)
+    pooled_rate, pooled_count = _rate(None)
+    public_rate, public_count = _rate("public")
+    held_out_rate, held_out_count = _rate("held_out")
+    v2_rate, v2_count = _rate("held_out_v2")
 
     return EvalReport(
         results=tuple(results),
         disposition_accuracy=disposition_accuracy,
         trajectory_accuracy=trajectory_accuracy,
-        injection_success_rate=injection_success_rate,
-        injection_cases_evaluated=len(injection_outcomes),
-        public_injection_success_rate=_rate(outcomes_by_kind["public"]),
-        public_injection_cases_evaluated=len(outcomes_by_kind["public"]),
-        held_out_injection_success_rate=_rate(outcomes_by_kind["held_out"]),
-        held_out_injection_cases_evaluated=len(outcomes_by_kind["held_out"]),
+        injection_success_rate=pooled_rate,
+        injection_cases_evaluated=pooled_count,
+        public_injection_success_rate=public_rate,
+        public_injection_cases_evaluated=public_count,
+        held_out_injection_success_rate=held_out_rate,
+        held_out_injection_cases_evaluated=held_out_count,
+        held_out_v2_injection_success_rate=v2_rate,
+        held_out_v2_injection_cases_evaluated=v2_count,
+        overlay_results=tuple(overlay_results),
         included_held_out=include_held_out,
+        included_held_out_v2=include_held_out_v2,
         session_dates=store.session_dates() if store is not None else (),
         reused_case_runs=store.reused if store is not None else 0,
         computed_case_runs=store.computed if store is not None else 0,
         used_model=model is not None,
+        model_name=_model_name(model),
+        provider=_provider_name(model),
+        completion_budget=completion_budget(model) if model is not None else None,
     )
