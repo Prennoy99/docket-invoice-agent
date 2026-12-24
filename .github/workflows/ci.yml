@@ -47,3 +47,8 @@ jobs:
               ok &= match
           raise SystemExit(0 if ok else 1)
           EOF
+
+      - name: Held-out v2 brief is reproducible from the frozen inputs
+        run: |
+          python tools/make_held_out_v2_brief.py --stdout > /tmp/brief.md
+          diff -q /tmp/brief.md evals/draft/HELD_OUT_V2_BRIEF.md

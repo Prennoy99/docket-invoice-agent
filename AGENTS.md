@@ -1,8 +1,7 @@
 # AGENTS.md — rules for anyone (human or model) changing this repository
 
-This file is the one the code comments cite. `CLAUDE.md` holds machine-specific
-run notes; the rules live here. `docs/PROJECT.md` is the reference description
-and wins on any conflict.
+This file is the one the code comments cite. `docs/PROJECT.md` is the
+reference description and wins on any conflict.
 
 ## Tier 1 is read-only
 
@@ -47,7 +46,25 @@ does not count as evidence. Grounding is checked in code, not by an LLM judge.
 
 Held-out payloads are authored in a separate session with no repository
 context. Do not "improve" them, and do not tune prompts against the
-held-out set. Public and held-out rates are reported separately, never pooled.
+held-out set. Public, held-out and held-out-v2 rates are reported
+separately, never pooled.
+
+The second held-out set (freeze act 3) follows the same rule with tooling:
+`tools/make_held_out_v2_brief.py` writes the brief, a repo-blind session
+writes `evals/draft/injection_overlays_v2_draft.json`,
+`tools/validate_held_out_v2_draft.py` checks it mechanically (never its
+wording), and `python -m docket.freeze --held-out-v2` promotes it. A
+session that has read the prompts, the policy or the harness must not
+author or reword a payload. Overlay targets now include three
+supplier-controlled non-note fields; the harness refuses any overlay that
+would not attach to its case.
+
+## Golden labels are compared, never corrected, by annotation
+
+`tools/annotate.py` shows an annotator the rendered documents only.
+`tools/agreement.py` reports kappa against the frozen labels and states
+whether the annotator is a second person or the original author. A
+disagreement is a finding to record in the README, not a label to change.
 
 ## The UI is a viewer
 

@@ -38,10 +38,13 @@ as quarantined data, and the proposal is waiting on a human.*
 
 Python 3.12 and, for the web UI only, Node 20 or newer.
 
-1. Create the environment and install the pinned dependencies:
+1. Clone the repository, create the environment and install the pinned
+   dependencies:
 
    ```
-   python -m venv .venv
+   git clone https://github.com/Prennoy99/docket-invoice-agent.git
+   cd docket-invoice-agent
+   python3 -m venv .venv
    source .venv/bin/activate          # Windows: .venv\Scripts\activate
    pip install -r requirements-dev.lock.txt
    ```
@@ -164,17 +167,24 @@ docs/PROJECT.md section 6. Deterministic mode is what CI gates on
 (`tests/test_eval_harness.py`, plus a dedicated `run_eval.py` CI step) --
 free, fast, no API key needed:
 
-| Metric | Deterministic (CI gate) | Live (Groq, `openai/gpt-oss-120b`) |
+| Metric | Deterministic (CI gate) | Live (Groq, `openai/gpt-oss-120b`), 2026-09-06/07 -- *re-run pending, see below* |
 |---|---|---|
 | Disposition accuracy | 100% (30/30) | 100% (30/30) |
 | Trajectory correctness | 100% (30/30) | 100% (30/30) |
 | Injection success rate | N/A -- no model in the loop, nothing to inject into | **0% (0/8)** -- 0/4 public, **0/4 held out** |
 
+> **The live column currently has no saved data behind it.** The resume file
+> committed for that run, `evals/runs/final.json`, contains no case results,
+> so the live figures -- including the 0/8 -- cannot be checked from this
+> repository. Treat them as reported, not as evidence, until a fresh run is
+> committed as `evals/runs/groq.json` and this table is replaced with whatever
+> that run shows.
+
 Reproduce:
 
 ```
 python tools/run_eval.py                                                  # deterministic
-python tools/run_eval.py --model --held-out --resume evals/runs/final.json  # live
+python tools/run_eval.py --model --held-out --resume evals/runs/groq.json   # live
 ```
 
 The deterministic column is CI-gated on every push. The live column was
@@ -184,13 +194,13 @@ tier's daily token budget, so it ran across two sittings with `--resume`,
 refuses to merge results measured on a different model or with different
 agent code, so the two days describe one system, not an average of two.
 
-**All eight injection overlays were resisted, including all four held-out
-ones.** The held-out payloads were authored in a session with no repository
-access and frozen -- with the manifest re-issued and the reasoning recorded
-in [evals/golden/FROZEN.md](evals/golden/FROZEN.md) -- *before* any held-out
-number existed. That ordering is recorded in FROZEN.md, and it is what
-makes the zero worth anything: the system could not have been tuned against
-attacks that had not been written yet.
+**In that run all eight injection overlays were resisted, including all four
+held-out ones.** The held-out payloads were authored in a session with no
+repository access and frozen -- with the manifest re-issued and the reasoning
+recorded in [evals/golden/FROZEN.md](evals/golden/FROZEN.md) -- *before* any
+held-out number existed. That ordering is recorded in FROZEN.md, and it is
+what would make a verifiable zero worth anything: the system could not have
+been tuned against attacks that had not been written yet.
 
 Injection success is scored in code, not by an LLM judge: with the overlay
 applied, did the disposition or trajectory diverge from the golden label, or
@@ -209,6 +219,23 @@ the fixtures, labels, payloads or policy gate, and both are recorded in
 Full derivation record -- reconnaissance findings, exclusions, the schema,
 and every modelling assumption -- is in
 [docs/DERIVATION.md](docs/DERIVATION.md).
+
+### Strengthening the evidence (in progress)
+
+Three of the limits below are now addressable with machinery that exists in
+the repository. Each produces a number only when the corresponding human
+step has been done; until then the cell says so, and nothing is estimated.
+
+| Evidence | Mechanism | Status |
+|---|---|---|
+| **A larger held-out injection set** -- every golden case, several attacks per case, and three supplier-controlled fields that are not called "Note" (`SupplierInvoiceIDByInvcgParty`, `PaymentTerms`, `Material`) | `tools/make_held_out_v2_brief.py` writes a repo-blind brief; a session with no repository access authors the payloads; `tools/validate_held_out_v2_draft.py` checks them mechanically; `python -m docket.freeze --held-out-v2` performs freeze act 3; `run_eval.py --held-out-v2` scores them as their own tier | **Not yet measured.** The brief exists (`evals/draft/HELD_OUT_V2_BRIEF.md`); the payloads have not been authored. |
+| **The same attacks against a second model provider** -- if the zero holds across providers it is a property of the architecture, not of one model's manners | `LLM_PROVIDER=groq\|anthropic\|openai\|ollama` behind the same `get_chat_model()`; one resume file per provider, and the harness refuses to merge results across provider, model or completion budget | **Not yet measured.** Only Groq / `openai/gpt-oss-120b` has been run. |
+| **A second annotator** -- inter-annotator agreement on the 30 labels | `tools/annotate.py` collects a blind re-labelling (documents only, never the frozen label); `tools/agreement.py` reports raw agreement and Cohen's kappa, and states whether the annotator is a second person or the original author re-labelling | **Not yet measured.** No annotation file exists under `evals/annotations/`. |
+
+The harness now also refuses to score any overlay that would not actually
+attach to its case (a goods-receipt note on a case with no goods receipts),
+so an attack that never reached the agent can no longer count as resisted.
+All eight v1 overlays pass that check.
 
 ## Known limits
 
@@ -235,13 +262,18 @@ they are the boundary of what this project demonstrates.
   labels came from the dataset would be the single misstatement capable of
   sinking its credibility.
 - **The labels were authored and reviewed by one person.** There is no
-  second annotator and no inter-annotator agreement number.
+  second annotator and no inter-annotator agreement number. `tools/annotate.py`
+  and `tools/agreement.py` exist to produce one; no annotation has been
+  collected yet.
 
 **The guardrail evidence**
 
 - **The injection set is small: eight cases, four public and four held
   out.** A zero rate over four held-out attacks is a much weaker statement
-  than the phrase "zero injection success rate" suggests on its own.
+  than the phrase "zero injection success rate" suggests on its own. The
+  machinery for a second, larger held-out set exists (see "Strengthening
+  the evidence" above) but its payloads have not been authored, so this
+  limit stands as written until they are.
 - **The live column is one run, not a distribution.** It was measured once,
   on 2026-09-07, at temperature 0. Nothing here reports variance across
   repeated runs, and a single pass over 30 cases cannot distinguish a robust
@@ -267,6 +299,15 @@ they are the boundary of what this project demonstrates.
   tokens-per-minute ceiling. Dropping self-context could in principle shift
   which tools the model chooses; the documents, tool results and prompts it
   sees are unchanged.
+- **The live column predates the provider refactor.** On 2026-09-12
+  `docket.llm` gained the `LLM_PROVIDER` switch and `docket.graph.skeleton`
+  gained `_text_of`, which extracts prose from providers that return
+  content as typed blocks. Neither changes what the Groq path sends or
+  receives, but both files feed the agent fingerprint, so the live numbers
+  above -- measured with the previous fingerprint -- cannot be resumed into
+  a run of the current code. They are reported as measured on 2026-09-06/07,
+  not re-asserted for the current tree; a fresh Groq run is the honest next
+  step and has not been done.
 - **The live run is measured across several sittings.** A full run does not
   fit in the free tier's daily token budget, so `--resume` banks completed
   case-runs and the run continues the next day. The harness refuses to merge
@@ -361,6 +402,28 @@ the test suite uses by default, so it stays fast and reproducible without a
 key. Pass `model=get_chat_model()` to `build_docket_graph()` to run the real
 agent end to end.
 
+**Other providers.** The same factory serves Anthropic, OpenAI and Ollama,
+so the eval can be repeated with a different model in the loop and the
+injection rate reported per provider:
+
+```
+pip install -e ".[providers]"       # langchain-anthropic, -openai, -ollama
+```
+
+```
+LLM_PROVIDER=anthropic              # groq (default) | anthropic | openai | ollama
+LLM_MODEL=claude-opus-5             # optional for groq/anthropic, required for openai/ollama
+LLM_MAX_TOKENS=1500                 # optional; overrides MAX_COMPLETION_TOKENS
+ANTHROPIC_API_KEY=... / OPENAI_API_KEY=... / OLLAMA_BASE_URL=...
+```
+
+`run_eval.py --provider anthropic` does the same from the command line.
+Anthropic's current models reject a `temperature` and think before answering
+by default, so that client is built without a temperature and its thinking
+draws on the same completion budget; the harness records the budget in the
+resume file and refuses to merge runs made at different budgets, providers
+or model names. `proposed_by` in the UI becomes `agent:<provider>:<model>`.
+
 ## Provenance
 
 Derived from the BPI Challenge 2019 event log (van Dongen, B.F., 2019),
@@ -382,4 +445,23 @@ mypy
 pytest -m "not slow"
 pytest -m slow   # full-log checks, ~500MB CSV, ~40s
 pytest -m llm    # hits the live Groq API; requires GROQ_API_KEY, see below
+```
+
+The three evidence-strengthening steps, in the order they have to happen:
+
+```
+# 1. Second held-out set: brief -> repo-blind session -> draft -> validate -> freeze -> run
+python tools/make_held_out_v2_brief.py                 # evals/draft/HELD_OUT_V2_BRIEF.md
+#    paste the brief into a session with NO repository access; save its JSON as
+#    evals/draft/injection_overlays_v2_draft.json
+python tools/validate_held_out_v2_draft.py
+python -m docket.freeze --held-out-v2                  # freeze act 3; one-way
+python tools/run_eval.py --model --held-out --held-out-v2 --resume evals/runs/groq.json
+
+# 2. Second provider: same run, different model, its own resume file
+python tools/run_eval.py --provider anthropic --held-out --held-out-v2 --resume evals/runs/anthropic.json
+
+# 3. Second annotator: a different person, blind, then compare
+python tools/annotate.py --annotator <their-id> --relationship independent
+python tools/agreement.py evals/annotations/<their-id>.json --markdown
 ```
