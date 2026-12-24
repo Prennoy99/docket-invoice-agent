@@ -25,10 +25,14 @@ MODEL_CLIENT_LIBRARY_PREFIXES = (
     "langchain",
     "langchain_core",
     "langchain_groq",
+    "langchain_anthropic",
+    "langchain_openai",
+    "langchain_ollama",
     "langfuse",
     "anthropic",
     "openai",
     "groq",
+    "ollama",
 )
 POLICY_FORBIDDEN_IMPORT_PREFIXES = MODEL_CLIENT_LIBRARY_PREFIXES + ("langgraph",)
 

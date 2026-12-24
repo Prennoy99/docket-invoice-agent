@@ -443,6 +443,29 @@ def investigator_agent(
     )
 
 
+def _text_of(response: BaseMessage) -> str:
+    """The prose a model call produced, regardless of provider.
+
+    Groq (and OpenAI-compatible providers) return `content` as a plain
+    string. Anthropic returns a list of typed content blocks -- with
+    thinking on by default, a `thinking` block precedes the `text` block --
+    and `str(response.content)` on that list would put a Python repr of the
+    whole list into the Proposal summary the human approver reads, which is
+    both unreadable and a spurious citation-check failure. Only `text` blocks
+    are kept; thinking is the model's private reasoning, not evidence.
+    """
+    content = response.content
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(str(block.get("text", "")))
+    return "".join(parts)
+
+
 def _format_claim(claim: Claim) -> str:
     evidence = "; ".join(f"{handle.kind} {handle.key}" for handle in claim.evidence)
     return f"- {claim.text} [evidence: {evidence or 'none'}]"
@@ -471,7 +494,7 @@ def reconciler_narrative(reconciliation: Reconciliation, model: BaseChatModel) -
             HumanMessage(_format_claims(reconciliation.claims)),
         ]
     )
-    return str(response.content)
+    return _text_of(response)
 
 
 _PROPOSER_SYSTEM_PROMPT = """You write the justification a human approver \
@@ -511,4 +534,4 @@ def proposer_justification(
             ),
         ]
     )
-    return str(response.content)
+    return _text_of(response)
