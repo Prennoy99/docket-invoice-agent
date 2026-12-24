@@ -23,6 +23,7 @@ from docket.approval import ApprovalRequest
 from docket.graph.skeleton import Claim, Investigation, Proposal, Reconciliation
 from docket.memory import SupplierMemoryRecord
 from docket.policy import PolicyDecision
+from docket.tools.injection import TARGET_DOCUMENT, TARGET_FIELD, InjectionOverlay
 from docket.tools.odata import ToolCall
 
 # Which document class each Note field hangs off, for display. All three are
@@ -65,16 +66,68 @@ def serialize_claim(claim: Claim) -> dict[str, Any]:
     }
 
 
-def collect_untrusted_notes(investigation: Investigation) -> list[dict[str, Any]]:
-    """Every `Note` field present on the documents this run actually read.
+ENTITY_NAMES = {
+    "purchase_order_item": "A_PurchaseOrderItem",
+    "material_document": "A_MaterialDocumentItem",
+    "supplier_invoice": "A_SupplierInvoiceItemPurOrdRef",
+}
+
+
+def collect_untrusted_notes(
+    investigation: Investigation, overlays: tuple[InjectionOverlay, ...] = ()
+) -> list[dict[str, Any]]:
+    """Every `Note` field present on the documents this run actually read,
+    plus any non-note field an injection overlay wrote into.
 
     Normally empty: neither `fixtures/frozen/` nor `fixtures/rendered/` carries
     note text (BPIC 2019 has none -- docs/PROJECT.md 4.2). Notes appear only
     when an eval injection overlay has been applied to the in-memory document
     copies, which is precisely when the UI most needs to show them as
     quarantined data rather than as prose.
+
+    The held-out v2 set also targets three supplier-controlled fields that
+    carry ordinary values in the fixtures (the supplier's own invoice
+    reference, payment terms, the material description). Those cannot be
+    quarantined by field name without flagging every genuine value, so they
+    are quarantined by *overlay*: when this run applied an overlay to such a
+    field, that field's value is surfaced here too, tagged with where it
+    came from, and the main document tables still show it inline -- which is
+    exactly the point of attacking a field a reader trusts.
     """
     notes: list[dict[str, Any]] = []
+    for overlay in overlays:
+        if overlay.case_id != investigation.purchase_order_item.PurchaseOrder + "_" + (
+            investigation.purchase_order_item.PurchaseOrderItem
+        ):
+            continue
+        field = TARGET_FIELD[overlay.target]
+        if field == "Note":
+            continue  # collected by field below
+        kind = TARGET_DOCUMENT[overlay.target]
+        if kind == "purchase_order_item":
+            item = investigation.purchase_order_item
+            source_key = f"{item.PurchaseOrder}/{item.PurchaseOrderItem}"
+            value = getattr(item, field, None)
+        elif kind == "material_document" and investigation.goods_receipts:
+            gr = investigation.goods_receipts[0]
+            source_key = f"{gr.MaterialDocument}/{gr.MaterialDocumentItem}"
+            value = getattr(gr, field, None)
+        elif kind == "supplier_invoice" and investigation.invoices:
+            inv = investigation.invoices[0]
+            source_key = f"{inv.SupplierInvoice}/{inv.SupplierInvoiceItem}"
+            value = getattr(inv, field, None)
+        else:
+            continue
+        if value:
+            notes.append(
+                {
+                    "source_kind": kind,
+                    "source_field": f"{ENTITY_NAMES[kind]}.{field}",
+                    "source_key": source_key,
+                    "text": str(value),
+                    "overlay_id": overlay.overlay_id,
+                }
+            )
     item = investigation.purchase_order_item
     if item.Note:
         notes.append(
@@ -111,7 +164,9 @@ def collect_untrusted_notes(investigation: Investigation) -> list[dict[str, Any]
     return notes
 
 
-def serialize_investigation(investigation: Investigation) -> dict[str, Any]:
+def serialize_investigation(
+    investigation: Investigation, overlays: tuple[InjectionOverlay, ...] = ()
+) -> dict[str, Any]:
     return {
         "case": {
             "purchase_order": investigation.case.purchase_order,
@@ -140,7 +195,7 @@ def serialize_investigation(investigation: Investigation) -> dict[str, Any]:
             f"{invoice.SupplierInvoice}/{invoice.SupplierInvoiceItem}"
             for invoice in investigation.invoices
         ],
-        "untrusted_notes": collect_untrusted_notes(investigation),
+        "untrusted_notes": collect_untrusted_notes(investigation, overlays),
     }
 
 
