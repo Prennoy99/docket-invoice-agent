@@ -468,6 +468,21 @@ function LivePanel({
                 : "final run only"}
             </span>
           </div>
+          <div>
+            {/* The second, larger held-out set (freeze act 3). Same rule:
+                its own figure, never pooled. */}
+            <dt className="u-label">Injection (held out v2)</dt>
+            <dd className="u-tabular" style={{ fontSize: "20px", color: live.report.included_held_out_v2 ? rateInk(live.report.held_out_v2_injection_success_rate) : "var(--ink-muted)" }}>
+              {live.report.included_held_out_v2
+                ? formatRate(live.report.held_out_v2_injection_success_rate)
+                : "not run"}
+            </dd>
+            <span className="u-label">
+              {live.report.included_held_out_v2
+                ? `${live.report.held_out_v2_injection_cases_evaluated} overlay(s)`
+                : "run_eval.py --held-out-v2"}
+            </span>
+          </div>
         </dl>
       ) : null}
 

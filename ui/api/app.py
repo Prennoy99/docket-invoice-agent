@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from docket.approval import ApprovalRejected, approval_request_for
 from docket.graph.skeleton import CaseKey
-from docket.llm import DEFAULT_MODEL
+from docket.llm import API_KEY_VARIABLES, resolve_model_name, resolve_provider
 from docket.policy import DEFAULT_TOLERANCE_POLICY
 
 from . import evals
@@ -48,6 +48,7 @@ from .state import (
     list_runs,
     memory_store,
     new_run_id,
+    overlay_by_id,
     register_run,
     repo_root,
     utc_now,
@@ -116,6 +117,32 @@ NODE_MATRIX = [
 ]
 
 
+def _live_provider_key() -> tuple[str, str | None]:
+    """The configured provider and the env var its key must be in (None for
+    a local provider that needs no key)."""
+    provider = resolve_provider()
+    return provider, API_KEY_VARIABLES[provider]
+
+
+def _live_mode_available() -> bool:
+    provider, key_variable = _live_provider_key()
+    if key_variable and not os.environ.get(key_variable):
+        return False
+    try:
+        resolve_model_name(provider)
+    except ValueError:
+        return False
+    return True
+
+
+def _live_model_label() -> str:
+    provider, _ = _live_provider_key()
+    try:
+        return f"{provider}:{resolve_model_name(provider)}"
+    except ValueError:
+        return f"{provider}:(LLM_MODEL not set)"
+
+
 @app.get("/api/meta")
 def get_meta() -> dict[str, Any]:
     """Static facts about this deployment, for the UI to render honestly."""
@@ -130,8 +157,8 @@ def get_meta() -> dict[str, Any]:
             "are lost when the server stops. Run with a single worker: a resumed "
             "interrupt() must reach the same checkpointer instance that created it."
         ),
-        "live_mode_available": bool(os.environ.get("GROQ_API_KEY")),
-        "live_model": os.environ.get("GROQ_MODEL", DEFAULT_MODEL),
+        "live_mode_available": _live_mode_available(),
+        "live_model": _live_model_label(),
         "node_matrix": NODE_MATRIX,
         # Read off the live policy object rather than restated in the client,
         # so the UI cannot describe a tolerance rule the code does not apply.
@@ -196,6 +223,7 @@ def create_run(request: RunRequest) -> dict[str, Any]:
         )
 
     graph, proposed_by = graph_for(request.mode, request.overlay_id)
+    applied_overlays = (overlay_by_id(request.overlay_id),) if request.overlay_id else ()
     case = CaseKey(request.purchase_order, request.purchase_order_item)
     run_id = new_run_id()
     thread_id = f"ui-{run_id}"
@@ -222,7 +250,7 @@ def create_run(request: RunRequest) -> dict[str, Any]:
 
     proposal = result["proposal"]
     payload = {
-        "investigation": serialize_investigation(result["investigation"]),
+        "investigation": serialize_investigation(result["investigation"], applied_overlays),
         "reconciliation": serialize_reconciliation(result["reconciliation"]),
         "policy": serialize_policy(result["policy"]),
         "proposal": serialize_proposal(proposal),
@@ -400,10 +428,11 @@ def post_live_eval(held_out: bool = False) -> dict[str, Any]:
     and is reported as failed -- never as a completed run missing four
     attacks.
     """
-    if not os.environ.get("GROQ_API_KEY"):
+    if not _live_mode_available():
+        _, key_variable = _live_provider_key()
         raise UiError(
-            "GROQ_API_KEY is not set, so a live run cannot start. The deterministic "
-            "numbers above are unaffected -- they need no key.",
+            f"{key_variable or 'LLM_MODEL'} is not set, so a live run cannot start. "
+            "The deterministic numbers above are unaffected -- they need no key.",
             status_code=503,
         )
     return evals.start_live_run(include_held_out=held_out)

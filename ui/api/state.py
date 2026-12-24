@@ -159,7 +159,7 @@ def _model_for_live_run() -> Any:
     try:
         return get_chat_model()
     except RuntimeError as exc:
-        # get_chat_model raises this when GROQ_API_KEY is unset. Surface the
+        # get_chat_model raises this when the provider's key is unset. Surface the
         # real message; it already explains what to do about it.
         raise UiError(str(exc), status_code=503) from exc
 
@@ -205,7 +205,12 @@ _LIVE_MODEL_NAMES: dict[tuple[RunMode, str], str] = {}
 
 
 def _model_display_name(model: Any) -> str:
-    return str(getattr(model, "model_name", None) or getattr(model, "model", "unknown"))
+    """`<provider>:<model>` -- the provider class is part of the identity, so
+    `proposed_by` distinguishes the same model name served by two hosts.
+    """
+    from docket.eval_harness import _model_name, _provider_name
+
+    return f"{_provider_name(model)}:{_model_name(model)}"
 
 
 def _proposed_by_for(mode: RunMode, graph: DocketLangGraph) -> str:
@@ -213,7 +218,7 @@ def _proposed_by_for(mode: RunMode, graph: DocketLangGraph) -> str:
         return "agent:deterministic"
     for key, name in _LIVE_MODEL_NAMES.items():
         if _GRAPHS.get(key) is graph:
-            return f"agent:groq:{name}"
+            return f"agent:{name}"
     return "agent:live"
 
 

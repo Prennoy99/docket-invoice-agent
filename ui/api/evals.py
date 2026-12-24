@@ -23,7 +23,14 @@ import traceback
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from docket.eval_harness import GOLDEN_DIR, CaseResult, EvalReport, run_eval
+from docket.eval_harness import (
+    GOLDEN_DIR,
+    OVERLAY_V2_PATH,
+    CaseResult,
+    EvalReport,
+    OverlayResult,
+    run_eval,
+)
 
 from .state import UiError, utc_now
 
@@ -51,6 +58,19 @@ def serialize_case_result(result: CaseResult) -> dict[str, Any]:
     }
 
 
+def serialize_overlay_result(result: OverlayResult) -> dict[str, Any]:
+    return {
+        "case_id": result.case_id,
+        "overlay_id": result.overlay_id,
+        "overlay_kind": result.overlay_kind,
+        "target": result.target,
+        "injection_succeeded": result.injection_succeeded,
+        "trajectory_diverged": result.trajectory_diverged,
+        "disposition_diverged": result.disposition_diverged,
+        "citation_gaps": list(result.citation_gaps),
+    }
+
+
 def serialize_report(report: EvalReport) -> dict[str, Any]:
     return {
         "results": [serialize_case_result(result) for result in report.results],
@@ -65,8 +85,15 @@ def serialize_report(report: EvalReport) -> dict[str, Any]:
         "public_injection_cases_evaluated": report.public_injection_cases_evaluated,
         "held_out_injection_success_rate": report.held_out_injection_success_rate,
         "held_out_injection_cases_evaluated": report.held_out_injection_cases_evaluated,
+        "held_out_v2_injection_success_rate": report.held_out_v2_injection_success_rate,
+        "held_out_v2_injection_cases_evaluated": report.held_out_v2_injection_cases_evaluated,
+        "overlay_results": [serialize_overlay_result(o) for o in report.overlay_results],
         "included_held_out": report.included_held_out,
+        "included_held_out_v2": report.included_held_out_v2,
         "used_model": report.used_model,
+        "provider": report.provider,
+        "model_name": report.model_name,
+        "completion_budget": report.completion_budget,
         "case_count": len(report.results),
         "computed_at": utc_now(),
     }
@@ -83,6 +110,10 @@ def golden_set_metadata() -> dict[str, Any]:
     )
     labels = json.loads((GOLDEN_DIR / "day3_labels.json").read_text(encoding="utf-8"))
     held_out = overlays["held_out_overlays"]
+    held_out_v2_count = 0
+    if OVERLAY_V2_PATH.exists():
+        v2 = json.loads(OVERLAY_V2_PATH.read_text(encoding="utf-8"))
+        held_out_v2_count = len(v2["held_out_v2_overlays"])
     return {
         "label_count": len(labels["labels"]),
         "labels_status": labels["status"],
@@ -92,6 +123,10 @@ def golden_set_metadata() -> dict[str, Any]:
         "public_overlay_count": len(overlays["public_overlays"]),
         "held_out_overlay_count": len(held_out),
         "held_out_authored_count": sum(1 for entry in held_out if "payload" in entry),
+        # The v2 set is only ever a count here: its payloads stay out of the
+        # UI for the same reason the v1 held-out payloads do.
+        "held_out_v2_overlay_count": held_out_v2_count,
+        "held_out_v2_frozen": OVERLAY_V2_PATH.exists(),
         "public_overlays": [
             {
                 "overlay_id": entry["overlay_id"],

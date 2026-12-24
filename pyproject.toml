@@ -28,6 +28,15 @@ ui = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
 ]
+# Alternative model providers for docket.llm.get_chat_model (LLM_PROVIDER=
+# anthropic|openai|ollama). Optional so the core install and CI keep exactly
+# one model client, and so the per-provider injection results can be
+# reproduced by anyone with the matching key.
+providers = [
+    "langchain-anthropic>=1.0",
+    "langchain-openai>=1.0",
+    "langchain-ollama>=1.0",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -51,6 +60,12 @@ strict = true
 # gates to its viewer. Check it explicitly when working on it:
 #     mypy ui/api --ignore-missing-imports
 files = ["src", "tools"]
+
+# The `providers` extra is optional and CI does not install it, so its clients
+# may be absent when mypy runs. docket.llm annotates each one as BaseChatModel.
+[[tool.mypy.overrides]]
+module = ["langchain_anthropic.*", "langchain_openai.*", "langchain_ollama.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 markers = [

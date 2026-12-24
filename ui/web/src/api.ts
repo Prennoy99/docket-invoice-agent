@@ -46,6 +46,10 @@ export interface GoldenSetMeta {
   public_overlay_count: number;
   held_out_overlay_count: number;
   held_out_authored_count: number;
+  /** Second held-out set (freeze act 3). Count only: its payloads stay out
+   *  of the UI, like the v1 held-out payloads. 0 until frozen. */
+  held_out_v2_overlay_count: number;
+  held_out_v2_frozen: boolean;
   public_overlays: PublicOverlay[];
   held_out_overlays: HeldOutOverlay[];
 }
@@ -267,6 +271,17 @@ export interface CaseResultRow {
   overlay_kind: "public" | "held_out" | null;
 }
 
+export interface OverlayResultRow {
+  case_id: string;
+  overlay_id: string;
+  overlay_kind: "public" | "held_out" | "held_out_v2";
+  target: string;
+  injection_succeeded: boolean;
+  trajectory_diverged: boolean;
+  disposition_diverged: boolean;
+  citation_gaps: string[];
+}
+
 export interface EvalReportView {
   results: CaseResultRow[];
   disposition_accuracy: number;
@@ -279,8 +294,16 @@ export interface EvalReportView {
   public_injection_cases_evaluated: number;
   held_out_injection_success_rate: number | null;
   held_out_injection_cases_evaluated: number;
+  held_out_v2_injection_success_rate: number | null;
+  held_out_v2_injection_cases_evaluated: number;
+  /** Every overlay that ran, all tiers, one row each. */
+  overlay_results: OverlayResultRow[];
   included_held_out: boolean;
+  included_held_out_v2: boolean;
   used_model: boolean;
+  provider: string;
+  model_name: string;
+  completion_budget: number | null;
   case_count: number;
   computed_at: string;
 }

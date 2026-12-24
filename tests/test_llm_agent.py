@@ -181,3 +181,101 @@ def test_live_groq_investigator_gathers_required_evidence() -> None:
     called = {call.name for call in investigation.tool_calls}
     assert "list_A_MaterialDocumentItem" in called
     assert "list_A_SupplierInvoiceItemPurOrdRef" in called
+
+
+# --- providers and provider-neutral text extraction --------------------------
+
+
+def test_text_of_handles_string_and_block_list_content() -> None:
+    """Anthropic returns content as typed blocks (thinking first, then text);
+    Groq returns a plain string. Both must yield only the prose."""
+    from docket.graph.skeleton import _text_of
+
+    assert _text_of(AIMessage(content="plain")) == "plain"
+    blocks = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "private reasoning"},
+            {"type": "text", "text": "cites 4507000983/00010"},
+            "and a bare string block",
+        ]
+    )
+    assert _text_of(blocks) == "cites 4507000983/00010and a bare string block"
+    assert "private reasoning" not in _text_of(blocks)
+
+
+def test_provider_resolution_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from docket.llm import resolve_model_name, resolve_provider
+
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    assert resolve_provider() == "groq"
+    assert resolve_provider("Anthropic") == "anthropic"
+    with pytest.raises(ValueError, match="unknown LLM_PROVIDER"):
+        resolve_provider("bedrock")
+
+    assert resolve_model_name("groq") == "openai/gpt-oss-120b"
+    assert resolve_model_name("anthropic") == "claude-opus-5"
+    with pytest.raises(ValueError, match="LLM_MODEL must be set"):
+        resolve_model_name("openai")
+
+    monkeypatch.setenv("GROQ_MODEL", "legacy-name")
+    assert resolve_model_name("groq") == "legacy-name"
+    monkeypatch.setenv("LLM_MODEL", "explicit")
+    assert resolve_model_name("groq") == "explicit"
+    assert resolve_model_name("groq", "argument") == "argument"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "package", "expected_class"),
+    [
+        ("groq", None, "langchain_groq", "ChatGroq"),
+        ("anthropic", None, "langchain_anthropic", "ChatAnthropic"),
+        ("openai", "gpt-5", "langchain_openai", "ChatOpenAI"),
+        ("ollama", "llama3.1", "langchain_ollama", "ChatOllama"),
+    ],
+)
+def test_every_provider_constructs_offline_with_the_shared_budget(
+    provider: str,
+    model: str | None,
+    package: str,
+    expected_class: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Construction only -- no network. Skips when the optional provider
+    package is not installed, so the core suite stays independent of the
+    `providers` extra."""
+    pytest.importorskip(package)
+    from docket.llm import MAX_COMPLETION_TOKENS, completion_budget, get_chat_model
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
+
+    built = get_chat_model(provider=provider, model=model)
+
+    assert type(built).__name__ == expected_class
+    assert completion_budget(built) == MAX_COMPLETION_TOKENS
+
+    monkeypatch.setenv("LLM_MAX_TOKENS", "4000")
+    assert completion_budget(get_chat_model(provider=provider, model=model)) == 4000
+
+
+def test_anthropic_client_is_not_sent_a_temperature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Current Anthropic models reject sampling parameters with a 400."""
+    pytest.importorskip("langchain_anthropic")
+    from docket.llm import get_chat_model
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    assert getattr(get_chat_model(provider="anthropic"), "temperature", None) is None
+
+
+def test_missing_key_names_the_variable_for_the_selected_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docket.llm import get_chat_model
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY is not set"):
+        get_chat_model(provider="anthropic")
