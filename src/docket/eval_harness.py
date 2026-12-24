@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -379,6 +380,9 @@ class ResumeStore:
             "measured_at": datetime.now(UTC).isoformat(),
         }
         self.computed += 1
+        # Saved per case-run, not per sitting: a killed process or a power cut
+        # must not cost results that were already measured.
+        self.save()
 
     def session_dates(self) -> tuple[str, ...]:
         dates = {
@@ -390,7 +394,10 @@ class ResumeStore:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        # Write-then-rename, so an interrupted or failed write (a full disk)
+        # leaves the previous file intact rather than a truncated one.
+        partial = self.path.with_name(self.path.name + ".partial")
+        partial.write_text(
             json.dumps(
                 {
                     "model": self.model_name,
@@ -405,6 +412,7 @@ class ResumeStore:
             + "\n",
             encoding="utf-8",
         )
+        os.replace(partial, self.path)
 
 
 def agent_fingerprint() -> str:

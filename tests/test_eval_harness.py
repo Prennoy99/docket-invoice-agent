@@ -177,6 +177,18 @@ def test_resume_store_is_write_once(tmp_path: Path) -> None:
         store.put(key, {"disposition": "hold"})
 
 
+def test_resume_store_banks_each_result_as_it_is_recorded(tmp_path: Path) -> None:
+    """No explicit save(): a killed process must not lose finished case-runs."""
+    path = tmp_path / "resume.json"
+    key = ResumeStore.key("4507000983_00010", None)
+    ResumeStore(path, model_name="m", agent="a").put(key, {"disposition": "post"})
+
+    reopened = ResumeStore(path, model_name="m", agent="a").get(key)
+
+    assert reopened is not None and reopened["disposition"] == "post"
+    assert list(tmp_path.iterdir()) == [path]  # no partial file left behind
+
+
 def test_resume_records_the_dates_results_were_measured(tmp_path: Path) -> None:
     """Provenance for a run that spans sittings, so the README can say so."""
     store_path = tmp_path / "resume.json"
